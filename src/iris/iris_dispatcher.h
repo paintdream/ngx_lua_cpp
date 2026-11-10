@@ -107,8 +107,8 @@ namespace iris {
 						preempted = false;
 					} else {
 						preempted = warp.preempt();
-						// recheck after preempted
-						state = preempted && (warp.suspend_count.load(std::memory_order_relaxed) <= suspend_level);
+						// recheck after preempted (Dekker pair with suspend() + queue_routine_parallel_internal())
+						state = preempted && (warp.suspend_count.load(std::memory_order_seq_cst) <= suspend_level);
 					}
 				} else {
 					preempted = false;
@@ -280,6 +280,7 @@ namespace iris {
 
 		template <bool s>
 		typename std::enable_if<!s>::type init_storage(size_t thread_count) noexcept(noexcept(std::declval<iris_warp_t>().storage.queue_buffers.resize(thread_count))) {
+			thread_count = std::max(thread_count, size_t(1));
 			storage.queue_buffers.resize(thread_count);
 			storage.queue_versions.resize(thread_count);
 		}
@@ -363,7 +364,7 @@ namespace iris {
 				stack_next_warp = nullptr;
 				thread_warp.store(nullptr, std::memory_order_release);
 
-				if (queueing.exchange(queue_state_t::idle, std::memory_order_relaxed) == queue_state_t::pending) {
+				if (queueing.exchange(queue_state_t::idle, std::memory_order_acq_rel) == queue_state_t::pending) {
 					flush();
 				}
 
@@ -376,7 +377,7 @@ namespace iris {
 
 		// blocks all tasks preemptions, stacked with internally counting.
 		bool suspend() noexcept {
-			bool ret = suspend_count.fetch_add(1, std::memory_order_acquire) == 0;
+			bool ret = suspend_count.fetch_add(1, std::memory_order_seq_cst) == 0;
 			invoke_suspend_warp<iris_warp_t>();
 			return ret;
 		}
@@ -389,7 +390,7 @@ namespace iris {
 			if (ret) {
 				invoke_resume_warp<iris_warp_t>();
 				// all suspend requests removed, try to flush me
-				if (queueing.exchange(queue_state_t::idle, std::memory_order_relaxed) == queue_state_t::pending) {
+				if (queueing.exchange(queue_state_t::idle, std::memory_order_acq_rel) == queue_state_t::pending) {
 					flush();
 				}
 			}
@@ -596,7 +597,7 @@ namespace iris {
 		bool preempt() noexcept {
 			iris_warp_t** expected = nullptr;
 			iris_warp_t* current = get_current_internal();
-			if (thread_warp.compare_exchange_strong(expected, &get_current_internal(), std::memory_order_acquire)) {
+			if (thread_warp.compare_exchange_strong(expected, &get_current_internal(), std::memory_order_seq_cst)) {
 				get_current_internal() = this;
 				stack_next_warp = current;
 				invoke_enter_warp<iris_warp_t>();
@@ -613,7 +614,7 @@ namespace iris {
 			suspend();
 
 			suspend_guard_t guard(this);
-			if (thread_warp.load(std::memory_order_acquire) == nullptr) {
+			if (thread_warp.load(std::memory_order_seq_cst) == nullptr) {
 				if /* constexpr */ (self_execute) {
 					func();
 
@@ -669,7 +670,7 @@ namespace iris {
 				execute_counter = 0;
 				task_t* p = storage.executing_head;
 				if (p == nullptr) {
-					p = storage.queueing_head.exchange(nullptr, std::memory_order_relaxed);
+					p = storage.queueing_head.exchange(nullptr, std::memory_order_acquire);
 					task_t* q = nullptr;
 
 					while (p != nullptr) {
@@ -689,6 +690,11 @@ namespace iris {
 					execute_counter++;
 
 					if ((!force && is_suspended()) || *warp_ptr != this) {
+						// interrupted: the queue may still hold tasks, so re-publish
+						// as pending -- otherwise a concurrent final resume() can
+						// exchange executing -> idle and neither side re-flushes
+						// (lost wakeup, the remaining tasks would starve forever).
+						queueing.store(queue_state_t::pending, std::memory_order_relaxed);
 						return;
 					}
 
@@ -730,8 +736,14 @@ namespace iris {
 						execute_counter++;
 						counter = next_version;
 
-						if ((!force && is_suspended()) || *warp_ptr != this)
+						if ((!force && is_suspended()) || *warp_ptr != this) {
+							// interrupted: the queue may still hold tasks, so re-publish
+							// as pending -- otherwise a concurrent final resume() can
+							// exchange executing -> idle and neither side re-flushes
+							// (lost wakeup, the remaining tasks would starve forever).
+							queueing.store(queue_state_t::pending, std::memory_order_relaxed);
 							return;
+						}
 					}
 
 					if (current_version + 1 == counter) {
@@ -764,6 +776,12 @@ namespace iris {
 						if (preempted && !yield()) {
 							// already yielded? try to repost me to process remaining tasks.
 							flush();
+						} else if (!preempted) {
+							// entered while already current (e.g. a warp held by a long-lived
+							// preempt_guard_t): release 'executing' so subsequent pushes flush.
+							if (queueing.exchange(queue_state_t::idle, std::memory_order_acq_rel) == queue_state_t::pending) {
+								flush();
+							}
 						}
 					} else {
 						queueing.store(queue_state_t::pending, std::memory_order_relaxed);
@@ -1159,6 +1177,8 @@ namespace iris {
 
 		static constexpr size_t task_head_duplicate_count = default_task_duplicate_count;
 		static constexpr size_t sub_allocator_count = default_sub_allocator_count;
+		static constexpr size_t task_ring_capacity = 32;
+		static constexpr size_t task_ring_mask = task_ring_capacity - 1;
 
 		template <typename element_t>
 		using general_allocator_t = allocator_t<element_t>;
@@ -1167,6 +1187,141 @@ namespace iris {
 		using task_allocator_t = allocator_t<normal_task_t>;
 		using large_task_allocator_t = allocator_t<large_task_t>;
 		using root_allocator_t = typename task_allocator_t::root_allocator_t;
+
+		struct thread_index_t {
+			thread_index_t() noexcept : owner(nullptr), value(~size_t(0)) {}
+			const iris_async_worker_t* owner;
+			size_t value;
+		};
+
+		struct task_ring_cell_t {
+			std::atomic<size_t> sequence;
+			task_base_t* data;
+		};
+
+		// Bounded Vyukov MPMC ring buffer with an unbounded lock-free overflow fallback.
+		// Normal path: 1 CAS enqueue / 1 CAS dequeue in strict FIFO order without ABA.
+		// Overflow path: only entered if all duplicate rings for a priority are full.
+		struct
+#if __cplusplus >= 201703L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201703L)
+		alignas(default_cache_line_size)
+#endif
+		task_head_slot_t {
+			static constexpr size_t pad_atomic_size = default_cache_line_size > sizeof(std::atomic<size_t>) ? default_cache_line_size - sizeof(std::atomic<size_t>) : 1;
+
+			task_head_slot_t() noexcept : enqueue_pos(0), dequeue_pos(0), overflow_head(nullptr) {
+				for (size_t i = 0; i < task_ring_capacity; i++) {
+					cells[i].sequence.store(i, std::memory_order_relaxed);
+					cells[i].data = nullptr;
+				}
+			}
+
+			bool try_push_ring(task_base_t* task) noexcept {
+				task_ring_cell_t* cell;
+				size_t pos = enqueue_pos.load(std::memory_order_relaxed);
+				while (true) {
+					cell = &cells[pos & task_ring_mask];
+					size_t seq = cell->sequence.load(std::memory_order_acquire);
+					ptrdiff_t diff = static_cast<ptrdiff_t>(seq) - static_cast<ptrdiff_t>(pos);
+					if (diff == 0) {
+						if (enqueue_pos.compare_exchange_weak(pos, pos + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+							break;
+						}
+					} else if (diff < 0) {
+						return false; // full
+					} else {
+						pos = enqueue_pos.load(std::memory_order_relaxed);
+					}
+				}
+
+				cell->data = task;
+				cell->sequence.store(pos + 1, std::memory_order_release);
+				return true;
+			}
+
+			void push_overflow(task_base_t* task) noexcept {
+				task_base_t* node = overflow_head.load(std::memory_order_relaxed);
+				do {
+					task->next = node;
+				} while (!overflow_head.compare_exchange_weak(node, task, std::memory_order_acq_rel, std::memory_order_relaxed));
+			}
+
+			void push(task_base_t* task) noexcept {
+				if (!try_push_ring(task)) {
+					push_overflow(task);
+				}
+			}
+
+			task_base_t* try_pop_ring() noexcept {
+				task_ring_cell_t* cell;
+				size_t pos = dequeue_pos.load(std::memory_order_relaxed);
+				while (true) {
+					cell = &cells[pos & task_ring_mask];
+					size_t seq = cell->sequence.load(std::memory_order_acquire);
+					ptrdiff_t diff = static_cast<ptrdiff_t>(seq) - static_cast<ptrdiff_t>(pos + 1);
+					if (diff == 0) {
+						if (dequeue_pos.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) {
+							break;
+						}
+					} else if (diff < 0) {
+						return nullptr; // empty
+					} else {
+						pos = dequeue_pos.load(std::memory_order_relaxed);
+					}
+				}
+
+				task_base_t* task = cell->data;
+				cell->sequence.store(pos + task_ring_mask + 1, std::memory_order_release);
+				return task;
+			}
+
+			task_base_t* try_pop_overflow() noexcept {
+				if (overflow_head.load(std::memory_order_acquire) != nullptr) {
+					task_base_t* task = overflow_head.exchange(nullptr, std::memory_order_acquire);
+					if (task != nullptr) {
+						task_base_t* next = task->next;
+						task->next = nullptr;
+						if (next != nullptr) {
+							task_base_t* org = overflow_head.exchange(next, std::memory_order_release);
+							if (org != nullptr) {
+								do {
+									task_base_t* n = org->next;
+									task_base_t* node = overflow_head.load(std::memory_order_relaxed);
+									do {
+										org->next = node;
+									} while (!overflow_head.compare_exchange_weak(node, org, std::memory_order_relaxed, std::memory_order_relaxed));
+									org = n;
+								} while (org != nullptr);
+								std::atomic_thread_fence(std::memory_order_acq_rel);
+							}
+						}
+						return task;
+					}
+				}
+
+				return nullptr;
+			}
+
+			task_base_t* try_pop() noexcept {
+				task_base_t* task = try_pop_ring();
+				if (task != nullptr) {
+					return task;
+				}
+				return try_pop_overflow();
+			}
+
+			bool has_task() const noexcept {
+				return enqueue_pos.load(std::memory_order_acquire) != dequeue_pos.load(std::memory_order_acquire) ||
+					overflow_head.load(std::memory_order_acquire) != nullptr;
+			}
+
+			std::atomic<size_t> enqueue_pos;
+			uint8_t enqueue_padding[pad_atomic_size];
+			std::atomic<size_t> dequeue_pos;
+			std::atomic<task_base_t*> overflow_head;
+			uint8_t dequeue_padding[default_cache_line_size > (sizeof(std::atomic<size_t>) + sizeof(std::atomic<task_base_t*>)) ? default_cache_line_size - sizeof(std::atomic<size_t>) - sizeof(std::atomic<task_base_t*>) : 1];
+			task_ring_cell_t cells[task_ring_capacity];
+		};
 
 		iris_async_worker_t() : internal_thread_count(0), priority_task_threshold(0), waiting_thread_count(0), limit_count(0), timed_waiters(0) {
 			proxy_get_current_thread_index = &iris_async_worker_t::get_current_thread_index_internal;
@@ -1208,11 +1363,11 @@ namespace iris {
 		void start() {
 			IRIS_ASSERT(task_heads.empty()); // must not started
 
-			std::vector<std::atomic<task_base_t*>> heads(threads.size() * task_head_duplicate_count);
-			for (size_t i = 0; i < heads.size(); i++) {
-				heads[i].store(nullptr, std::memory_order_relaxed);
+			if (threads.empty()) {
+				threads.emplace_back();
 			}
 
+			std::vector<task_head_slot_t> heads(threads.size() * task_head_duplicate_count);
 			task_heads = std::move(heads);
 			terminated.store(0, std::memory_order_release);
 
@@ -1225,7 +1380,9 @@ namespace iris {
 		}
 
 		void make_current(size_t i) noexcept {
-			proxy_get_current_thread_index() = i;
+			thread_index_t& info = proxy_get_current_thread_index();
+			info.owner = (i == ~size_t(0)) ? nullptr : this;
+			info.value = i;
 		}
 
 		void thread_loop(size_t i) {
@@ -1281,6 +1438,7 @@ namespace iris {
 		template <typename... args_t>
 		size_t append(args_t&&... args) {
 			IRIS_ASSERT(is_terminated());
+			IRIS_ASSERT(task_heads.empty()); // must not started
 			size_t id = threads.size();
 			threads.emplace_back(std::forward<args_t>(args)...);
 			return id;
@@ -1352,7 +1510,10 @@ namespace iris {
 		}
 
 		// get current thread index
-		size_t get_current_thread_index() const noexcept { return proxy_get_current_thread_index(); }
+		size_t get_current_thread_index() const noexcept {
+			const thread_index_t& info = proxy_get_current_thread_index();
+			return info.owner == this ? info.value : ~size_t(0);
+		}
 
 		// get the count of threads in worker, including customized threads
 		size_t get_thread_count() const noexcept {
@@ -1386,8 +1547,14 @@ namespace iris {
 
 		template <typename callable_t>
 		typename std::enable_if<!is_large_task<typename std::remove_reference<callable_t>::type>::value, task_base_t*>::type new_task(callable_t&& func) {
-			static thread_local size_t allocator_spin = 0;
-			size_t index = (get_current_thread_index() + allocator_spin++) % sub_allocator_count;
+			size_t thread_index = get_current_thread_index();
+			size_t index;
+			if (thread_index != ~size_t(0)) {
+				index = thread_index % sub_allocator_count;
+			} else {
+				static thread_local size_t allocator_spin = 0;
+				index = (allocator_spin++) % sub_allocator_count;
+			}
 			task_allocator_t& current_allocator = task_allocators[index];
 			task_t<callable_t>* task = reinterpret_cast<task_t<callable_t>*>(current_allocator.allocate(1));
 			static_assert(sizeof(task_t<callable_t>) == sizeof(normal_task_t), "Task size mismatch!");
@@ -1451,39 +1618,22 @@ namespace iris {
 				IRIS_ASSERT(!threads.empty());
 				priority = std::min(priority, std::max(internal_thread_count, (size_t)1) - 1u);
 
-				// try empty slots first
-				size_t index = 0;
-				ptrdiff_t max_diff = std::numeric_limits<ptrdiff_t>::min();
 				size_t thread_count = threads.size();
 				size_t current_thread_index = get_current_thread_index();
 				current_thread_index = current_thread_index == ~size_t(0) ? 0 : current_thread_index;
 
 				for (size_t n = 0; n < task_head_duplicate_count; n++) {
 					size_t k = (n + current_thread_index) % task_head_duplicate_count;
-					std::atomic<task_base_t*>& task_head = task_heads[priority + k * thread_count];
-					task_base_t* expected = nullptr;
-					if (task_head.compare_exchange_strong(expected, task, std::memory_order_release)) {
+					if (task_heads[priority + k * thread_count].try_push_ring(task)) {
 						// dispatch immediately
 						wakeup_one_with_priority(priority);
 						return;
-					} else {
-						ptrdiff_t diff = task - expected;
-						if (diff >= max_diff) {
-							max_diff = diff;
-							index = k;
-						}
 					}
 				}
 
-				// full, chain to farest one
-				std::atomic<task_base_t*>& task_head = task_heads[priority + index * thread_count];
-
-				// avoid legacy compiler bugs
-				// see https://en.cppreference.com/w/cpp/atomic/atomic/compare_exchange
-				task_base_t* node = task_head.load(std::memory_order_relaxed);
-				do {
-					task->next = node;
-				} while (!task_head.compare_exchange_weak(node, task, std::memory_order_acq_rel, std::memory_order_relaxed));
+				// all rings full at this priority, spill to overflow stack on preferred slot
+				size_t k = current_thread_index % task_head_duplicate_count;
+				task_heads[priority + k * thread_count].push_overflow(task);
 
 				// dispatch immediately
 				wakeup_one_with_priority(priority);
@@ -1491,12 +1641,8 @@ namespace iris {
 				// not started
 				execute_task(task); // execute immediately
 			} else {
-				// terminate requested, chain to default task_head at 0
-				std::atomic<task_base_t*>& task_head = task_heads[0];
-				task_base_t* node = task_head.load(std::memory_order_relaxed);
-				do {
-					task->next = node;
-				} while (!task_head.compare_exchange_weak(node, task, std::memory_order_acq_rel, std::memory_order_relaxed));
+				// terminate requested, push to default slot at 0
+				task_heads[0].push(task);
 			}
 		}
 
@@ -1544,14 +1690,10 @@ namespace iris {
 
 			bool empty = true;
 			for (size_t i = 0; i < task_heads.size(); i++) {
-				std::atomic<task_base_t*>& task_head = task_heads[i];
-				task_base_t* task = task_head.exchange(nullptr, std::memory_order_acquire);
-				empty = empty && (task == nullptr);
-
-				while (task != nullptr) {
-					task_base_t* p = task;
-					task = task->next;
-					execute_task(p);
+				task_head_slot_t& slot = task_heads[i];
+				while (task_base_t* task = slot.try_pop()) {
+					empty = false;
+					execute_task(task);
 				}
 			}
 
@@ -1652,14 +1794,9 @@ namespace iris {
 			priority_task_threshold = threshold;
 		}
 
-		struct thread_index_t {
-			thread_index_t() noexcept : value(~size_t(0)) {}
-			size_t value;
-		};
-
 	protected:
-		static size_t& get_current_thread_index_internal() noexcept {
-			return iris_static_instance_t<thread_index_t>::get_thread_local().value;
+		static thread_index_t& get_current_thread_index_internal() noexcept {
+			return iris_static_instance_t<thread_index_t>::get_thread_local();
 		}
 
 		void wakeup_one_with_priority(size_t priority) {
@@ -1675,8 +1812,8 @@ namespace iris {
 
 		// try fetching a task with given priority
 		std::pair<size_t, size_t> fetch(size_t priority_size) const noexcept {
-			size_t thread_count = threads.size();
-			if (thread_count != 0) {
+			if (!task_heads.empty()) {
+				size_t thread_count = threads.size();
 				size_t current_thread_index = get_current_thread_index();
 				current_thread_index = current_thread_index == ~size_t(0) ? 0 : current_thread_index;
 
@@ -1684,7 +1821,7 @@ namespace iris {
 					size_t m = (k + current_thread_index) % task_head_duplicate_count;
 					for (size_t n = 0; n < priority_size; n++) {
 						size_t i = m * thread_count + n;
-						if (task_heads[i].load(std::memory_order_acquire) != nullptr) {
+						if (task_heads[i].has_task()) {
 							return std::make_pair(i, n);
 						}
 					}
@@ -1703,42 +1840,17 @@ namespace iris {
 
 			if (index != ~size_t(0)) {
 				size_t priority = slot.second;
-				std::atomic<task_base_t*>& task_head = task_heads[index];
-				if (task_head.load(std::memory_order_acquire) != nullptr) {
-					// fetch a task atomically
-					task_base_t* task = task_head.exchange(nullptr, std::memory_order_acquire);
-					if (task != nullptr) {
-						task_base_t* org = task_head.exchange(task->next, std::memory_order_release);
-
-						// return the remaining
-						if (org != nullptr) {
-							do {
-								task_base_t* next = org->next;
-
-								// avoid legacy compiler bugs
-								// see https://en.cppreference.com/w/cpp/atomic/atomic/compare_exchange
-								task_base_t* node = task_head.load(std::memory_order_relaxed);
-								do {
-									org->next = node;
-								} while (!task_head.compare_exchange_weak(node, org, std::memory_order_relaxed, std::memory_order_relaxed));
-
-								org = next;
-							} while (org != nullptr);
-
-							std::atomic_thread_fence(std::memory_order_acq_rel);
+				task_base_t* task = task_heads[index].try_pop();
+				if (task != nullptr) {
+					IRIS_ASSERT(!threads.empty());
+					if (waiting_thread_count.load(std::memory_order_seq_cst) > priority + limit_count) {
+						if (fetch(priority_size).first != ~size_t(0)) {
 							wakeup_one_with_priority(priority);
-						} else {
-							IRIS_ASSERT(!threads.empty());
-							if (waiting_thread_count.load(std::memory_order_seq_cst) > priority + limit_count) {
-								if (fetch(priority_size).first != ~size_t(0)) {
-									wakeup_one_with_priority(priority);
-								}
-							}
 						}
-
-						// in case task->task() throws exceptions
-						execute_task(task);
 					}
+
+					// in case task->task() throws exceptions
+					execute_task(task);
 				}
 
 				return true;
@@ -1749,9 +1861,9 @@ namespace iris {
 
 	protected:
 		// read-mostly / immutable control block
-		size_t& (*proxy_get_current_thread_index)();
+		thread_index_t& (*proxy_get_current_thread_index)();
 		std::vector<thread_t> threads; // worker
-		std::vector<std::atomic<task_base_t*>> task_heads; // task pointer list
+		std::vector<task_head_slot_t> task_heads; // task pointer list
 		size_t internal_thread_count; // the count of internal thread
 		size_t priority_task_threshold;
 		std::function<bool(task_base_t*, size_t&)> priority_task_handler;

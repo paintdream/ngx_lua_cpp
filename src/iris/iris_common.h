@@ -618,8 +618,8 @@ namespace iris {
 		IRIS_ASSERT(value != 0);
 #if defined(_MSC_VER)
 #if !defined(_M_AMD64)
-		uint32_t lowPart = (uint32_t)(value & 0xffffffff);
-		return lowPart == 0 ? iris_get_trailing_zeros((uint32_t)((value >> 31) >> 1)) + 32 : iris_get_trailing_zeros(lowPart);
+		uint32_t low_part = (uint32_t)(value & 0xffffffff);
+		return low_part == 0 ? iris_get_trailing_zeros((uint32_t)((value >> 31) >> 1)) + 32 : iris_get_trailing_zeros(low_part);
 #else
 		unsigned long index;
 		_BitScanForward64(&index, value);
@@ -2142,7 +2142,7 @@ namespace iris {
 	template <typename value_t, template <typename...> class allocator_t = iris_default_block_allocator_t, bool enable_memory_fence = true, typename listener_t = void, template <typename...> class debug_allocator_t = allocator_t, bool enable_spsc_optimize = enable_memory_fence>
 	struct iris_queue_list_t : protected allocator_t<impl::node_t<value_t, allocator_t, enable_memory_fence, allocator_t, enable_spsc_optimize>>, protected enable_in_out_fence_t<> {
 		using element_t = value_t;
-		using value_type = value_t; // ducktype surface alias for container contracts (e.g. proxy_view_t queue face)
+		using value_type = value_t; // ducktype surface alias for container contracts
 		using node_t = impl::node_t<element_t, debug_allocator_t, enable_memory_fence, debug_allocator_t, enable_spsc_optimize>;
 		using node_allocator_t = debug_allocator_t<node_t>;
 
@@ -2407,7 +2407,7 @@ namespace iris {
 			return pop_head->top();
 		}
 
-		// queue-contract alias: front() is the next element to pop (same as top())
+		// front() is the next element to pop, same as top()
 		element_t& front() noexcept { return top(); }
 		const element_t& front() const noexcept { return top(); }
 
@@ -2820,11 +2820,11 @@ namespace iris {
 		iris_queue_quick_list_t(const iris_queue_quick_list_t& rhs) = delete;
 		iris_queue_quick_list_t& operator = (const iris_queue_quick_list_t& rhs) = delete;
 
-		explicit iris_queue_quick_list_t(const node_allocator_t& allocator) noexcept(noexcept(std::declval<node_allocator_t>().allocate(1))) : base_t(allocator) {
+		explicit iris_queue_quick_list_t(const node_allocator_t& allocator) noexcept(noexcept(std::declval<node_allocator_t>().allocate(1))) : base_t(allocator), address_to_nodes(allocator), nodes(allocator) {
 			node_insert(base_t::pop_head);
 		}
 
-		iris_queue_quick_list_t() noexcept(noexcept(std::declval<node_allocator_t>().allocate(1))) : base_t() {
+		iris_queue_quick_list_t() noexcept(noexcept(std::declval<node_allocator_t>().allocate(1))) : base_t(), address_to_nodes(), nodes() {
 			node_insert(base_t::pop_head);
 		}
 		
@@ -2833,7 +2833,7 @@ namespace iris {
 			address_to_nodes.clear();
 		}
 
-		iris_queue_quick_list_t(iris_queue_quick_list_t&& rhs) noexcept : base_t(std::move(rhs)), nodes(std::move(rhs.nodes)), address_to_nodes(std::move(rhs.address_to_nodes)) {}
+		iris_queue_quick_list_t(iris_queue_quick_list_t&& rhs) noexcept : base_t(std::move(rhs)), address_to_nodes(std::move(rhs.address_to_nodes)), nodes(std::move(rhs.nodes)) {}
 		iris_queue_quick_list_t& operator = (iris_queue_quick_list_t&& rhs) noexcept {
 			base_t::operator = (std::move(rhs));
 			nodes = std::move(rhs.nodes);
@@ -2878,8 +2878,13 @@ namespace iris {
 		}
 
 	protected:
-		std::vector<iris_key_value_t<const void*, node_t*>> address_to_nodes;
-		std::vector<node_t*> nodes;
+		// The bookkeeping tables follow the SAME allocator as the node blocks,
+		// so a container on a ROUTED allocator (e.g. a snapshot region) keeps
+		// ALL of its storage there. Host-heap side tables reallocate when a
+		// node is added inside a rolled-back window and leave the restored
+		// control words pointing at freed memory (Space ECS, 2026-11-26).
+		std::vector<iris_key_value_t<const void*, node_t*>, debug_allocator_t<iris_key_value_t<const void*, node_t*>>> address_to_nodes;
+		std::vector<node_t*, debug_allocator_t<node_t*>> nodes;
 	};
 
 	// crtp-based resource handle reuse pool
